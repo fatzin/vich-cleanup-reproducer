@@ -1,0 +1,39 @@
+#!/usr/bin/env php
+<?php
+// Runs the real vich:cleanup command four times. Every file is in use, so no file may be lost.
+
+chdir(dirname(__DIR__));
+
+function console(string $arguments, bool $show = true): int
+{
+    exec(escapeshellarg(PHP_BINARY).' bin/console '.$arguments.' 2>&1', $lines, $code);
+    $result = array_filter($lines, fn ($l) => preg_match('/(found|deleted)\.$|rows,/', $l));
+    if ($show || $code) {
+        echo '   ', implode("\n   ", $result ?: $lines), "\n"; // no result: something went wrong, so show all of it
+    }
+
+    return $code;
+}
+
+$wrong = 0;
+foreach ([
+    'Control: each mapping has its own directory' => ['separate', '', false],
+    'Bug 1: two mappings share one directory' => ['dev', '', false],
+    'Control: nobody deletes anything, pages of 2 rows' => ['separate', ' --mapping=photos --batch-size=2', false],
+    'Bug 2: a photo is deleted while the command reads' => ['separate', ' --mapping=photos --batch-size=2', true],
+] as $title => [$env, $options, $delete]) {
+    echo "\n$title\n";
+    if (console("app:load --env=$env", false)) {
+        exit(2);
+    }
+    echo "   \$ bin/console vich:cleanup --force$options --env=$env\n";
+    putenv('DELETE_DURING_CLEANUP'.($delete ? '=1' : ''));
+    $code = console("vich:cleanup --force$options --env=$env --no-interaction");
+    putenv('DELETE_DURING_CLEANUP');
+    if ($code) {
+        exit(2);
+    }
+    $wrong += console("app:check --env=$env");
+}
+echo "\n", $wrong ? "$wrong of 4 runs lost files that are in use.\n" : "No run lost a file.\n";
+exit($wrong ? 1 : 0);

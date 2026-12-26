@@ -1,0 +1,329 @@
+--- a/src/Command/CleanupCommand.php
++++ b/src/Command/CleanupCommand.php
+@@ -22,6 +22,12 @@
+     public const int DEFAULT_BATCH_SIZE = 1000;
+     public const int MAX_BATCH_SIZE = 10000;
+ 
++    /** @var array<string, array<string, true>> */
++    private array $referencedFiles = [];
++
++    /** @var array<string, string> */
++    private array $destinations = [];
++
+     /**
+      * @param ManagerRegistry[] $managerRegistries
+      */
+@@ -107,6 +113,8 @@
+ 
+         $io->info(\sprintf('Found %d uploadable class(es).', \count($uploadableClasses)));
+ 
++        $this->referencedFiles = $this->destinations = [];
++
+         // Process each mapping
+         $mappingsToProcess = $requestedMapping ? [$requestedMapping] : \array_keys($this->mappings);
+ 
+@@ -144,110 +152,14 @@
+         InputInterface $input,
+         SymfonyStyle $io
+     ): int {
+-        // Collect all file paths referenced in the database
++        // Collect all file paths referenced in the database, also those of the other mappings that store
++        // their files in the same place, inside of it or around it: their files are listed there, too
+         $referencedFiles = [];
+ 
+-        foreach ($uploadableClasses as $className) {
+-            $fields = $this->metadataReader->getUploadableFields($className, $mappingName);
+-
+-            if (empty($fields)) {
+-                continue;
+-            }
+-
+-            $io->text(\sprintf('Scanning entities: %s', $className));
+-
+-            // Get all objects for this class
+-            $objectManager = $this->getManagerForClass($className);
+-
+-            if (null === $objectManager) {
+-                $io->warning(\sprintf('No object manager found for class "%s". Skipping.', $className));
+-                continue;
+-            }
+-
+-            /** @var class-string $className */
+-            $repository = $objectManager->getRepository($className);
+-
+-            // Check if repository has createQueryBuilder method
+-            if (!\method_exists($repository, 'createQueryBuilder')) {
+-                $io->warning(\sprintf('Repository for class "%s" does not support query builder. Skipping.', $className));
+-                continue;
+-            }
+-
+-            $qb = $repository->createQueryBuilder('e');
+-
+-            // Get total count
+-            $totalCount = (int) (clone $qb)
+-                ->select('COUNT(e)')
+-                ->getQuery()
+-                ->getSingleScalarResult();
+-
+-            if (0 === $totalCount) {
+-                $io->text('No entities found.');
+-                continue;
+-            }
+-
+-            // Only show the progress bar in interactive mode
+-            $progressBar = null;
+-            if ($input->isInteractive()) {
+-                $progressBar = new ProgressBar($io, $totalCount);
+-                $progressBar->setFormat('verbose');
+-                $progressBar->start();
+-            } else {
+-                $io->text(\sprintf('Processing %d entities...', $totalCount));
+-            }
+-
+-            // Process in batches
+-            $offset = 0;
+-
+-            while ($offset < $totalCount) {
+-                $entities = $qb
+-                    ->setFirstResult($offset)
+-                    ->setMaxResults($batchSize)
+-                    ->getQuery()
+-                    ->getResult();
+-
+-                foreach ($entities as $entity) {
+-                    foreach ($fields as $fieldName => $field) {
+-                        \assert(\is_string($fieldName));
+-                        $mapping = $this->mappingFactory->fromField($entity, $fieldName);
+-
+-                        if (null === $mapping || $mapping->getMappingName() !== $mappingName) {
+-                            continue;
+-                        }
+-
+-                        $fileName = $mapping->getFileName($entity);
+-
+-                        if (!empty($fileName)) {
+-                            // Get the relative path
+-                            $uploadDir = $mapping->getUploadDir($entity);
+-                            $relativePath = (\is_string($uploadDir) && '' !== $uploadDir)
+-                                ? $uploadDir.'/'.$fileName
+-                                : $fileName;
+-
+-                            // Normalise path separators
+-                            $relativePath = \str_replace('\\', '/', $relativePath);
+-
+-                            $referencedFiles[$relativePath] = true;
+-                        }
+-                    }
+-
+-                    if (null !== $progressBar) {
+-                        $progressBar->advance();
+-                    }
+-                }
+-
+-                // Clear object manager to free memory
+-                /* @var \Doctrine\Persistence\ObjectManager $objectManager */
+-                $objectManager->clear();
+-
+-                $offset += $batchSize;
+-            }
+-
+-            if (null !== $progressBar) {
+-                $progressBar->finish();
+-                $io->newLine(2);
+-            } else {
+-                $io->text('Entity scanning completed.');
++        foreach (\array_keys($this->mappings) as $otherMappingName) {
++            if ($otherMappingName === $mappingName || $this->shareDestination($otherMappingName, $mappingName)) {
++                $this->referencedFiles[$otherMappingName] ??= $this->collectReferencedFiles($otherMappingName, $uploadableClasses, $batchSize, $input, $io);
++                $referencedFiles += $this->referencedFiles[$otherMappingName];
+             }
+         }
+ 
+@@ -325,7 +237,11 @@
+         $io->text(\sprintf('Found %d file(s) in storage (matching age criteria).', $fileCount));
+ 
+         // Find orphaned files
+-        $orphanedFiles = \array_diff_key($storageFiles, $referencedFiles);
++        $orphanedFiles = \array_filter(
++            $storageFiles,
++            fn (int|string $path): bool => !isset($referencedFiles[$this->fullPath($mappingName, (string) $path)]),
++            \ARRAY_FILTER_USE_KEY
++        );
+ 
+         $io->text(\sprintf('Found %d orphaned file(s).', \count($orphanedFiles)));
+ 
+@@ -384,6 +300,174 @@
+         return $deleted;
+     }
+ 
++    /**
++     * @return array<string, true> the full paths of the files that the entities of a mapping refer to
++     */
++    private function collectReferencedFiles(
++        string $mappingName,
++        array $uploadableClasses,
++        int $batchSize,
++        InputInterface $input,
++        SymfonyStyle $io
++    ): array {
++        $referencedFiles = [];
++
++        foreach ($uploadableClasses as $className) {
++            $fields = $this->metadataReader->getUploadableFields($className, $mappingName);
++
++            if (empty($fields)) {
++                continue;
++            }
++
++            $io->text(\sprintf('Scanning entities: %s', $className));
++
++            // Get all objects for this class
++            $objectManager = $this->getManagerForClass($className);
++
++            if (null === $objectManager) {
++                $io->warning(\sprintf('No object manager found for class "%s". Skipping.', $className));
++                continue;
++            }
++
++            /** @var class-string $className */
++            $repository = $objectManager->getRepository($className);
++
++            // Check if repository has createQueryBuilder method
++            if (!\method_exists($repository, 'createQueryBuilder')) {
++                $io->warning(\sprintf('Repository for class "%s" does not support query builder. Skipping.', $className));
++                continue;
++            }
++
++            $qb = $repository->createQueryBuilder('e');
++
++            // Get total count
++            $totalCount = (int) (clone $qb)
++                ->select('COUNT(e)')
++                ->getQuery()
++                ->getSingleScalarResult();
++
++            if (0 === $totalCount) {
++                $io->text('No entities found.');
++                continue;
++            }
++
++            // Only show the progress bar in interactive mode
++            $progressBar = null;
++            if ($input->isInteractive()) {
++                $progressBar = new ProgressBar($io, $totalCount);
++                $progressBar->setFormat('verbose');
++                $progressBar->start();
++            } else {
++                $io->text(\sprintf('Processing %d entities...', $totalCount));
++            }
++
++            // Process in batches. Each batch starts after the last identifier of the previous one, not at an
++            // offset: rows that other processes delete or update meanwhile must not hide the next ones,
++            // since the files of entities not seen here are removed.
++            $metadata = $objectManager->getClassMetadata($className);
++            $identifier = $metadata->getIdentifierFieldNames();
++            $lastId = null;
++
++            while (true) {
++                $batch = (clone $qb)->setMaxResults($batchSize);
++
++                foreach ($identifier as $i => $idField) {
++                    0 === $i ? $batch->orderBy('e.'.$idField) : $batch->addOrderBy('e.'.$idField);
++                }
++
++                if (null !== $lastId) {
++                    $after = [];
++                    $equal = '';
++
++                    foreach ($identifier as $i => $idField) {
++                        $after[] = \sprintf('(%se.%s > :vich_id_%d)', $equal, $idField, $i);
++                        $equal .= \sprintf('e.%s = :vich_id_%d AND ', $idField, $i);
++                        $batch->setParameter('vich_id_'.$i, $lastId[$idField], $metadata->getTypeOfField($idField));
++                    }
++
++                    $batch->andWhere(\implode(' OR ', $after));
++                }
++
++                $entities = $batch->getQuery()->getResult();
++
++                if ([] === $entities) {
++                    break;
++                }
++
++                $lastId = $metadata->getIdentifierValues($entities[\array_key_last($entities)]);
++
++                foreach ($entities as $entity) {
++                    foreach ($fields as $fieldName => $field) {
++                        \assert(\is_string($fieldName));
++                        $mapping = $this->mappingFactory->fromField($entity, $fieldName);
++
++                        if (null === $mapping || $mapping->getMappingName() !== $mappingName) {
++                            continue;
++                        }
++
++                        $fileName = $mapping->getFileName($entity);
++
++                        if (!empty($fileName)) {
++                            // Get the relative path
++                            $uploadDir = $mapping->getUploadDir($entity);
++                            $relativePath = (\is_string($uploadDir) && '' !== $uploadDir)
++                                ? $uploadDir.'/'.$fileName
++                                : $fileName;
++
++                            $referencedFiles[$this->fullPath($mappingName, $relativePath)] = true;
++                        }
++                    }
++
++                    if (null !== $progressBar) {
++                        $progressBar->advance();
++                    }
++                }
++
++                // Clear object manager to free memory
++                /* @var \Doctrine\Persistence\ObjectManager $objectManager */
++                $objectManager->clear();
++            }
++
++            if (null !== $progressBar) {
++                $progressBar->finish();
++                $io->newLine(2);
++            } else {
++                $io->text('Entity scanning completed.');
++            }
++        }
++
++        return $referencedFiles;
++    }
++
++    private function shareDestination(string $mappingName, string $otherMappingName): bool
++    {
++        $path = $this->fullPath($mappingName, '').'/';
++        $otherPath = $this->fullPath($otherMappingName, '').'/';
++
++        return \str_starts_with($path, $otherPath) || \str_starts_with($otherPath, $path);
++    }
++
++    /**
++     * The path with its upload destination, which files of different mappings can be compared by.
++     */
++    private function fullPath(string $mappingName, string $path): string
++    {
++        $destination = $this->destinations[$mappingName] ??= $this->realDestination($this->mappings[$mappingName]['upload_destination'] ?? '');
++        $segments = \explode('/', \str_replace('\\', '/', $destination.'/'.$path));
++
++        return \implode('/', \array_filter($segments, static fn (string $segment): bool => '' !== $segment && '.' !== $segment));
++    }
++
++    /**
++     * Directories may be written in several ways (relative, with "..", by a link). Other storages have names here.
++     */
++    private function realDestination(string $destination): string
++    {
++        $realPath = \realpath($destination);
++
++        return '' !== $destination && false !== $realPath ? $realPath : $destination;
++    }
++
+     private function getManagerForClass(string $className): ?ObjectManager
+     {
+         foreach ($this->managerRegistries as $managerRegistry) {

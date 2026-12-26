@@ -1,0 +1,36 @@
+#!/usr/bin/env php
+<?php
+// Bug 2 without a forced order: a second process deletes random photos while the real vich:cleanup command runs.
+// Each mapping has its own directory, and the command has its default options.
+
+chdir(dirname(__DIR__));
+
+function console(string $arguments): array
+{
+    exec(escapeshellarg(PHP_BINARY).' bin/console '.$arguments.' --env=separate --no-interaction 2>&1', $lines, $code);
+    if ($code && !str_starts_with($arguments, 'app:check')) {
+        exit(implode("\n", $lines)."\n");
+    }
+
+    return $lines;
+}
+
+$wrong = 0;
+foreach ([false, true, true, true, true, true] as $delete) {
+    console('app:load');
+    console('app:load-many');
+    $process = $delete ? proc_open([PHP_BINARY, 'bin/console', 'app:delete-photos', '--env=separate'], [], $pipes) : null;
+    console('vich:cleanup --force --mapping=photos');
+    if ($process) {
+        if (!proc_get_status($process)['running']) {
+            exit("The process that deletes photos has stopped too early.\n");
+        }
+        proc_terminate($process, 9);
+        proc_close($process);
+    }
+    $result = substr(implode(' ', console('app:check')), 0, 110);
+    $wrong += $lost = !str_contains($result, ', 0 without');
+    echo $delete ? 'Photos are deleted meanwhile: ' : 'Control, nobody deletes:      ', $result, "\n";
+}
+echo $wrong ? "$wrong of 6 runs lost files that are in use.\n" : "No run lost a file.\n";
+exit($wrong ? 1 : 0);
